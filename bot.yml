@@ -1,0 +1,123 @@
+# 🤖 تشغيل البرنامج بالكامل — ملف واحد (يومي + أسبوعي + الموقع + فيسبوك اختياري)
+# كل حاجة بتشتغل على سيرفرات GitHub — مش محتاج كمبيوترك مفتوح، ولا تيرمنال.
+name: 🤖 البرنامج
+
+on:
+  schedule:
+    - cron: "0 6 * * *"      # كل يوم ٨:٠٠ ص بتوقيت القاهرة (بوست اليوم + RUN PACK)
+    - cron: "0 15 * * 5"     # كل جمعة ٦:٠٠ م بتوقيت القاهرة (التقرير الأسبوعي)
+  workflow_dispatch:          # تشغيل يدوي من زرار Run workflow
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+  issues: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pet-lovers-bot
+  cancel-in-progress: false
+
+jobs:
+  # ================= ١) بناء المحتوى + تقرير اليوم =================
+  build:
+    name: بناء المحتوى + Issue اليوم
+    runs-on: ubuntu-latest
+    outputs:
+      today: ${{ steps.day.outputs.date }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: توليد كل الملفات (محتوى + لوحة + RUN PACK + قائمة أسعار)
+        run: |
+          python scripts/build.py
+          python scripts/today.py > today.md
+          python scripts/run_day.py
+          python scripts/weekly_report.py || true
+          echo "----- today.md -----"; head -20 today.md
+
+      - name: قراءة تاريخ اليوم
+        id: day
+        run: echo "date=$(date -u +%Y-%m-%d)" >> "$GITHUB_OUTPUT"
+
+      - name: حفظ الناتج في الريبو
+        run: |
+          git config user.name "pet-lovers-bot"
+          git config user.email "bot@petloversclinic.local"
+          git add -A
+          git diff --staged --quiet || git commit -m "🗓️ تشغيل تلقائي — $(date -u +%Y-%m-%d)"
+          git push || true
+
+      - name: إغلاق Issue اليوم السابق
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue list --state open --search "منشور اليوم in:title" --json number --jq '.[].number' \
+            | xargs -r -I{} gh issue close {} --comment "تم النشر ✅"
+
+      - name: فتح Issue «منشور اليوم»
+        if: github.event_name != 'push'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create --title "📅 منشور اليوم — ${{ steps.day.outputs.date }}" \
+            --body-file today.md --label "content" 2>/dev/null \
+            || gh issue create --title "📅 منشور اليوم — ${{ steps.day.outputs.date }}" --body-file today.md
+
+      - name: فتح Issue «التقرير الأسبوعي» (الجمعة فقط)
+        if: github.event.schedule == '0 15 * * 5' || github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create --title "📊 التقرير الأسبوعي — ${{ steps.day.outputs.date }}" \
+            --body-file reports/latest.md 2>/dev/null \
+            || echo "مفيش تقرير بعد — املا data/kpi.csv وهيتولد لوحده."
+
+      - name: تجهيز ملفات الموقع
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+  # ================= ٢) نشر الموقع على GitHub Pages =================
+  deploy:
+    name: نشر الموقع
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/configure-pages@v5
+      - id: deployment
+        uses: actions/deploy-pages@v4
+      - name: تسجيل لينك الموقع
+        run: |
+          echo "### 🌐 الموقع اتنشر على: ${{ steps.deployment.outputs.page_url }}" >> "$GITHUB_STEP_SUMMARY"
+
+  # ================= ٣) نشر فيسبوك (اختياري — لو ضفت الـSecrets) =================
+  facebook:
+    name: نشر فيسبوك (اختياري)
+    needs: build
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: نشر البوست (يبقى تخطي لو مفيش Secrets)
+        env:
+          FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+          FB_PAGE_TOKEN: ${{ secrets.FB_PAGE_TOKEN }}
+        run: |
+          if [ -z "$FB_PAGE_ID" ] || [ -z "$FB_PAGE_TOKEN" ]; then
+            echo "⏭️ تخطي — ضيف FB_PAGE_ID و FB_PAGE_TOKEN في Settings → Secrets عشان النشر التلقائي."
+          else
+            python scripts/publish_facebook.py
+          fi
